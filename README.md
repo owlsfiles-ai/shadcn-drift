@@ -1,5 +1,14 @@
 # shadcn-drift — انحراف مكونات shadcn/ui
 
+<!-- downloads:start -->
+## ⬇️ التحميل | Download
+
+- [shadcn-drift-v0.1.0.zip](https://github.com/owlsfiles-ai/shadcn-drift/releases/download/v0.1.0/shadcn-drift-v0.1.0.zip)
+- [SHA256SUMS.txt](https://github.com/owlsfiles-ai/shadcn-drift/releases/download/v0.1.0/SHA256SUMS.txt)
+- [صفحة الإصدارات | All releases](https://github.com/owlsfiles-ai/shadcn-drift/releases)
+<!-- downloads:end -->
+
+
 When you copy shadcn/ui components into your project, upstream fixes never
 arrive as a dependency update. This tool compares your copied components
 against upstream and sorts every difference into three piles: your intentional
