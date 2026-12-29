@@ -266,43 +266,85 @@ NOTES = {
 
 def classify(baseline: list[str], local: list[str],
              upstream: list[str], normalize: bool = True) -> list[Change]:
+    """Classify changed blocks, grouping blocks that overlap.
+
+    Overlapping local/upstream blocks form one region (connected
+    component), however many blocks each side contributed. A region
+    touched by both sides is "converged" only when both sides' RESULT
+    over the region's whole baseline span is identical -- comparing
+    just the changed lines called it converged when upstream had also
+    deleted an adjacent line local kept (a false clean hiding a missed
+    deletion), and greedy one-to-one matching double-counted one
+    region as conflict + missed_upstream.
+    """
     local_blocks = _changed_blocks(baseline, local, normalize)
     upstream_blocks = _changed_blocks(baseline, upstream, normalize)
+    tagged = [("local", blk) for blk in local_blocks] + \
+             [("upstream", blk) for blk in upstream_blocks]
+
+    parent = list(range(len(tagged)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(len(tagged)):
+        for j in range(i + 1, len(tagged)):
+            if tagged[i][0] != tagged[j][0] and _overlaps(
+                    tagged[i][1], tagged[j][1]):
+                parent[find(i)] = find(j)
+
+    regions: dict[int, list[tuple[str, tuple]]] = {}
+    for i, item in enumerate(tagged):
+        regions.setdefault(find(i), []).append(item)
+
+    def segment(blocks: list[tuple], other: list[str],
+                span_lo: int, span_hi: int) -> list[str]:
+        """One side's resulting lines over baseline[span_lo:span_hi]:
+        its changed lines, with untouched baseline lines in between."""
+        out: list[str] = []
+        cursor = span_lo
+        for b1, b2, o1, o2 in sorted(blocks):
+            out.extend(baseline[cursor:max(cursor, b1)])
+            out.extend(other[o1:o2])
+            cursor = max(cursor, b2)
+        out.extend(baseline[cursor:span_hi])
+        return out
+
+    def comparable(lines: list[str]) -> list[str]:
+        if normalize:
+            return [l for l in normalize_lines(lines) if l]
+        return lines
+
     changes: list[Change] = []
-    used_upstream: set[int] = set()
-
-    for lb in local_blocks:
-        match = None
-        for idx, ub in enumerate(upstream_blocks):
-            if idx not in used_upstream and _overlaps(lb, ub):
-                match = idx
-                break
-        if match is None:
-            changes.append(Change(
-                "intentional_local", lb[0] + 1, lb[1],
-                baseline[lb[0]:lb[1]], local[lb[2]:lb[3]], [],
-                NOTES["intentional_local"]))
+    for region in regions.values():
+        lbs = [blk for side, blk in region if side == "local"]
+        ubs = [blk for side, blk in region if side == "upstream"]
+        if not ubs:
+            for lb in lbs:
+                changes.append(Change(
+                    "intentional_local", lb[0] + 1, lb[1],
+                    baseline[lb[0]:lb[1]], local[lb[2]:lb[3]], [],
+                    NOTES["intentional_local"]))
+        elif not lbs:
+            for ub in ubs:
+                changes.append(Change(
+                    "missed_upstream", ub[0] + 1, ub[1],
+                    baseline[ub[0]:ub[1]], [], upstream[ub[2]:ub[3]],
+                    NOTES["missed_upstream"]))
         else:
-            used_upstream.add(match)
-            ub = upstream_blocks[match]
-            if normalize:
-                strip_blanks = lambda ls: [l for l in normalize_lines(ls) if l]  # noqa: E731
-                same = (strip_blanks(local[lb[2]:lb[3]])
-                        == strip_blanks(upstream[ub[2]:ub[3]]))
-            else:
-                same = local[lb[2]:lb[3]] == upstream[ub[2]:ub[3]]
-            kind = "converged" if same else "conflict"
+            span_lo = min(blk[0] for _, blk in region)
+            span_hi = max(blk[1] for _, blk in region)
+            local_seg = segment(lbs, local, span_lo, span_hi)
+            upstream_seg = segment(ubs, upstream, span_lo, span_hi)
+            kind = ("converged"
+                    if comparable(local_seg) == comparable(upstream_seg)
+                    else "conflict")
             changes.append(Change(
-                kind, min(lb[0], ub[0]) + 1, max(lb[1], ub[1]),
-                baseline[min(lb[0], ub[0]):max(lb[1], ub[1])],
-                local[lb[2]:lb[3]], upstream[ub[2]:ub[3]], NOTES[kind]))
-
-    for idx, ub in enumerate(upstream_blocks):
-        if idx not in used_upstream:
-            changes.append(Change(
-                "missed_upstream", ub[0] + 1, ub[1],
-                baseline[ub[0]:ub[1]], [], upstream[ub[2]:ub[3]],
-                NOTES["missed_upstream"]))
+                kind, span_lo + 1, span_hi, baseline[span_lo:span_hi],
+                local_seg, upstream_seg, NOTES[kind]))
 
     return sorted(changes, key=lambda c: (c.baseline_start, c.kind))
 
