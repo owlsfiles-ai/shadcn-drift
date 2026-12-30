@@ -656,34 +656,88 @@ def analyse_two_way(local: list[str], upstream: list[str],
     }
 
 
+def _bytes_differ(a: Path, b: Path) -> bool:
+    import hashlib
+    def digest(p):
+        h = hashlib.sha256()
+        with open(p, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    try:
+        return digest(a) != digest(b)
+    except OSError:
+        return True             # unreadable on one side: not identical
+
+
 def analyse_directory(local_dir: str | Path, upstream_dir: str | Path,
                       baseline_dir: str | Path | None = None,
                       normalize: bool = True) -> dict:
     """Whole components folder: per-file reports + aggregate summary."""
     local_dir, upstream_dir = Path(local_dir), Path(upstream_dir)
     baseline_dir = Path(baseline_dir) if baseline_dir else None
+    for label, root in (("local", local_dir), ("upstream", upstream_dir),
+                        ("baseline", baseline_dir)):
+        if root is not None and not root.is_dir():
+            # A typo'd path in CI used to report "0 files compared"
+            # and exit 0 — green over nothing.
+            raise ValueError(f"{label} directory does not exist or is "
+                             f"not a directory: {root}")
 
     def rel_files(root: Path) -> set[str]:
-        return {str(p.relative_to(root)) for p in root.rglob("*")
-                if p.is_file()}
+        # Follow symlinked subdirectories (components are often
+        # linked in monorepos) with a visited-set against cycles;
+        # rglob alone made them invisible without a word.
+        import os
+        found, visited = set(), set()
+        for dirpath, dirnames, filenames in os.walk(root,
+                                                    followlinks=True):
+            try:
+                real = Path(dirpath).resolve()
+            except OSError:
+                real = Path(dirpath)
+            if real in visited:
+                dirnames[:] = []
+                continue
+            visited.add(real)
+            for name in filenames:
+                p = Path(dirpath) / name
+                if p.is_file() or p.is_symlink():
+                    found.add(str(p.relative_to(root)))
+        return found
 
     local_files, upstream_files = rel_files(local_dir), rel_files(upstream_dir)
-    per_file, aggregate = {}, {}
+    per_file, aggregate, skipped = {}, {}, []
     for rel in sorted(local_files & upstream_files):
-        read = lambda p: p.read_text(encoding="utf-8").splitlines()  # noqa: E731
-        if baseline_dir and (baseline_dir / rel).is_file():
-            report = analyse(read(baseline_dir / rel), read(local_dir / rel),
-                             read(upstream_dir / rel), normalize)
-        else:
-            report = analyse_two_way(read(local_dir / rel),
-                                     read(upstream_dir / rel), normalize,
-                                     reason="لا أساس لهذا الملف في مجلد الأساس.")
+        # A binary or non-UTF-8 file in the folder (icon, image) used to
+        # crash the whole directory run with a traceback. Skip it by
+        # name with the reason — declared, never silent, never counted
+        # as compared.
+        try:
+            read = lambda p: p.read_text(encoding="utf-8").splitlines()  # noqa: E731
+            if baseline_dir and (baseline_dir / rel).is_file():
+                report = analyse(read(baseline_dir / rel),
+                                 read(local_dir / rel),
+                                 read(upstream_dir / rel), normalize)
+            else:
+                report = analyse_two_way(
+                    read(local_dir / rel), read(upstream_dir / rel),
+                    normalize,
+                    reason="لا أساس لهذا الملف في مجلد الأساس.")
+        except (UnicodeDecodeError, OSError) as e:
+            # Skipped is not the same as identical: a binary that
+            # differs upstream is a missed change, and CI must see
+            # it. Compare bytes (chunked hash) to tell them apart.
+            differs = _bytes_differ(local_dir / rel, upstream_dir / rel)
+            skipped.append({"file": rel, "differs": differs,
+                            "reason": f"{type(e).__name__}: {e}"})
+            continue
         per_file[rel] = {"mode": report["mode"], "summary": report["summary"],
                          "a11y": len(report["a11y_findings"])}
         for kind, count in report["summary"].items():
             aggregate[kind] = aggregate.get(kind, 0) + count
     return {"files_compared": len(per_file), "per_file": per_file,
-            "aggregate_summary": aggregate,
+            "aggregate_summary": aggregate, "skipped": skipped,
             "only_local": sorted(local_files - upstream_files),
             "only_upstream": sorted(upstream_files - local_files)}
 
@@ -760,8 +814,12 @@ def main(argv: list[str] | None = None) -> int:
         return Path(path).read_text(encoding="utf-8").splitlines()
 
     if args.local_dir and args.upstream_dir:
-        report = analyse_directory(args.local_dir, args.upstream_dir,
-                                   args.baseline_dir, normalize)
+        try:
+            report = analyse_directory(args.local_dir, args.upstream_dir,
+                                       args.baseline_dir, normalize)
+        except ValueError as e:
+            print(f"خطأ إدخال / input error: {e}", file=sys.stderr)
+            return 2
         print(json.dumps(report, ensure_ascii=False, indent=2)
               if args.json else
               "\n".join([f"ملفات قورنت: {report['files_compared']}",
@@ -770,7 +828,21 @@ def main(argv: list[str] | None = None) -> int:
                          f"أصل فقط: {report['only_upstream']}"] +
                         [f"- {rel}: {info['mode']} {info['summary']} "
                          f"وصولية={info['a11y']}"
-                         for rel, info in report["per_file"].items()]))
+                         for rel, info in report["per_file"].items()] +
+                        [f"- تُخطّي {sk['file']}: {sk['reason']}"
+                         for sk in report["skipped"]]))
+        # --fail-on-actionable used to be silently ignored in directory
+        # mode: CI stayed green over missed upstream fixes and conflicts.
+        if args.fail_on_actionable and (
+                report["aggregate_summary"].get("missed_upstream")
+                or report["aggregate_summary"].get("conflict")
+                or report["aggregate_summary"].get(
+                    "differs_unknown_origin")
+                or report["only_upstream"]
+                or any(sk["differs"] for sk in report["skipped"])
+                or any(info["a11y"]
+                       for info in report["per_file"].values())):
+            return 1
         return 0
 
     if not args.local or not args.upstream:
@@ -804,6 +876,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.fail_on_actionable and (
             report["summary"].get("missed_upstream")
             or report["summary"].get("conflict")
+            or report["summary"].get("differs_unknown_origin")
             or report["a11y_findings"]):
         return 1
     return 0
